@@ -1,7 +1,5 @@
-from operator import index
 import random
 import argparse
-import time
 import os
 import torch
 import torch.nn as nn
@@ -13,7 +11,7 @@ import flappy_bird_gymnasium
 from dqn import DQN
 from experience_replay import ReplayMemory
 
-# Load configuration
+# Device setup
 if torch.backends.mps.is_available():
     device = torch.device("mps")
 elif torch.cuda.is_available():
@@ -21,153 +19,165 @@ elif torch.cuda.is_available():
 else:
     device = torch.device("cpu")
 
-
 RUNS_DIR = "runs"
 os.makedirs(RUNS_DIR, exist_ok=True)
-# Agent class to run the DQN
+
+
 class Agent:
     def __init__(self, params_set):
-        self.params_set = params_set
         with open("parameters.yaml", "r") as f:
-            all_params_set = yaml.safe_load(f)
-            params = all_params_set[params_set]
-            
-        self.env_id = params["env_id"]
-        
-        self.epsilon_init = params["epsilon_init"]
-        self.epsilon_min = params["epsilon_min"]
-        self.epsilon_decay = params["epsilon_decay"]
-        
-        self.alpha = params["alpha"]
-        self.gamma = params["gamma"]
-        
+            params = yaml.safe_load(f)[params_set]
+
+        self.env_id         = params["env_id"]
+        self.epsilon_init   = params["epsilon_init"]
+        self.epsilon_min    = params["epsilon_min"]
+        self.epsilon_decay  = params["epsilon_decay"]
+
+        self.alpha              = params["alpha"]
+        self.gamma              = params["gamma"]
+
         self.replay_memory_size = params["replay_memory_size"]
-        self.mini_batch_size = params["mini_batch_size"]
-        self.network_sync_rate = params["network_sync_rate"]
-        self.reward_threshold = params["reward_threshold"]
-        
-        self.loss_fn = nn.MSELoss()
-        self.optimizer = None # will be initialized after creating the DQN
-        
-        self.LOG_DIR = os.path.join(RUNS_DIR, f"{params_set}_{int(time.time())}.log")
-        self.MODEL_DIR = os.path.join(RUNS_DIR, f"{params_set}_{int(time.time())}.pt")
-    
+        self.mini_batch_size    = params["mini_batch_size"]
+        self.network_sync_rate  = params["network_sync_rate"]
+
+        self.loss_fn = nn.SmoothL1Loss()
+        self.MODEL_PATH = os.path.join(RUNS_DIR, "best_model.pt")
+
     def run_agent(self, is_training=True, render=False):
         env = gym.make("FlappyBird-v0", render_mode="human" if render else None)
-        
-        num_states = env.observation_space.shape[0] # input dimension of the DQN
-        num_actions = env.action_space.n # output dimension of the DQN
-        
-        policy_dqn = DQN(state_dim=num_states, action_dim=num_actions).to(device)
-        
-        if is_training:          
-            replay_memory = ReplayMemory(maxLen=self.replay_memory_size)
-            epsilon = self.epsilon_init
 
-            target_dqn = DQN(state_dim=num_states, action_dim=num_actions).to(device)
-            target_dqn.load_state_dict(policy_dqn.state_dict()) # initialize target DQN with
-            
-            steps = 0
-            self.optimizer = optim.Adam(policy_dqn.parameters(), lr=self.alpha) 
-            best_reward = float("-inf")
+        num_states  = env.observation_space.shape[0]
+        num_actions = env.action_space.n
+
+        # Compute per-feature normalization scale from observation space bounds.
+        # Falls back to 1.0 for any infinite bound so division is always safe.
+        obs_high = env.observation_space.high
+        obs_low  = env.observation_space.low
+        obs_range = obs_high - obs_low
+        obs_range[obs_range == float("inf")] = 1.0   # guard against inf
+        obs_range[obs_range == 0.0]          = 1.0   # guard against zero
+        obs_scale = torch.tensor(obs_range, dtype=torch.float32).to(device)
+        obs_min   = torch.tensor(obs_low,   dtype=torch.float32).to(device)
+
+        def normalize(state_np):
+            t = torch.tensor(state_np, dtype=torch.float32).to(device)
+            return (t - obs_min) / obs_scale
+
+        policy_dqn = DQN(num_states, num_actions).to(device)
+
+        if not is_training:
+            policy_dqn.load_state_dict(torch.load(self.MODEL_PATH, map_location=device))
+            policy_dqn.eval()
+            epsilon = 0.0
+
+        if is_training:
+            replay_memory = ReplayMemory(self.replay_memory_size)
+            epsilon       = self.epsilon_init
+
+            target_dqn = DQN(num_states, num_actions).to(device)
+            target_dqn.load_state_dict(policy_dqn.state_dict())
+
+            optimizer    = optim.Adam(policy_dqn.parameters(), lr=self.alpha)
+            steps        = 0
+            best_reward  = float("-inf")
+
         for episode in itertools.count():
-            
-            state, _ = env.reset()
-            state = torch.tensor(state, dtype=torch.float32).to(device)
-            
-            episode_reward = 0
-            terminated = False
-            
-            while (not terminated and episode_reward < self.reward_threshold):
+            state, _       = env.reset()
+            state          = normalize(state)
+            episode_reward = 0.0
+            terminated     = False
+
+            while not terminated:
+                # --- action selection ---
                 if is_training and random.random() < epsilon:
-                    action = env.action_space.sample() # explore
+                    action = env.action_space.sample()          # int
                 else:
                     with torch.no_grad():
-                        action = policy_dqn(state.unsqueeze(dim=0)).squeeze().argmax() # exploit
-                    
-                next_state, reward, terminated, _, _ = env.step(action.item())
-                episode_reward += reward
-                
-                # convert to tensors
-                reward = torch.tensor(reward, dtype=torch.float32).to(device)
-                next_state = torch.tensor(next_state, dtype=torch.float32).to(device)
-                
-                
+                        action = policy_dqn(state.unsqueeze(0)).argmax().item()  # int
+
+                next_state, reward, terminated, _, _ = env.step(action)
+
+                # --- shaped reward ---
+                if terminated:
+                    reward = -5.0
+                else:
+                    reward += 0.1
+
+                next_state = normalize(next_state)
+                reward_t   = torch.tensor(reward, dtype=torch.float32).to(device)
+
                 if is_training:
-                    replay_memory.append((state, action, next_state, reward, terminated))
+                    # Store action as plain int — avoids torch.tensor()-on-tensor bug
+                    replay_memory.append((state, action, next_state, reward_t, terminated))
                     steps += 1
 
-                state = next_state
-                
-            print(f"Episode {episode+1} finished with reward {episode_reward} and epsilon {epsilon:.4f}")
-            
+                state          = next_state
+                episode_reward += reward
+
+            print(f"Episode {episode+1:>6} | Reward: {episode_reward:>8.2f} | Epsilon: {epsilon:.4f}")
+
             if is_training:
-                # epsilon decay
+                # --- epsilon decay (episode-based) ---
                 epsilon = max(self.epsilon_min, epsilon * self.epsilon_decay)
+
+                # --- save best model ---
                 if episode_reward > best_reward:
-                    log_msg = f"New best reward {episode_reward:.2f} for episode {episode+1} with epsilon {epsilon:.4f}"
-                    
-                    with open(self.LOG_DIR, "a") as log_file:
-                        log_file.write(log_msg + "\n")
-                        
-                    torch.save(policy_dqn.state_dict(), self.MODEL_DIR)
                     best_reward = episode_reward
-                    
-                    print(f"New best reward {best_reward:.2f} achieved, model saved to {self.MODEL_DIR}")
-                    
-            else:
-                # save the model if it achieves the reward threshold
-                if episode_reward >= self.reward_threshold:
-                    policy_dqn.load_state_dict(torch.load(self.MODEL_DIR)) # load the best model for testing
-                    policy_dqn.eval() # set to evaluation mode
-                
-            if is_training and len(replay_memory) >= self.mini_batch_size:
-                mini_batch = replay_memory.sample(self.mini_batch_size)
-                self.optimize(mini_batch, policy_dqn, target_dqn)
-                
-                # sync target DQN with policy DQN
-                if steps > self.network_sync_rate:
+                    torch.save(policy_dqn.state_dict(), self.MODEL_PATH)
+                    print(f"  ✔ Saved best model  (reward {best_reward:.2f})")
+
+                # --- train when buffer is ready ---
+                if len(replay_memory) >= self.mini_batch_size:
+                    batch = replay_memory.sample(self.mini_batch_size)
+                    self.optimize(batch, policy_dqn, target_dqn, optimizer)
+
+                # --- sync target network ---
+                if steps >= self.network_sync_rate:
                     target_dqn.load_state_dict(policy_dqn.state_dict())
                     steps = 0
-            # env.close()
-    
-    def optimize(self, mini_batch, policy_dqn, target_dqn):
-        states, actions, next_states, rewards, terminations = zip(*mini_batch)
-        states = torch.stack(states)
-        actions = torch.tensor(actions, dtype=torch.int64).unsqueeze(dim=1).to(device)
-        next_states = torch.stack(next_states)
-        rewards = torch.tensor(rewards, dtype=torch.float32).to(device)
-        terminations = torch.tensor(terminations, dtype=torch.float32).to(device)
-        
-        # Compute Q-values for the current states
+
+    def optimize(self, mini_batch, policy_dqn, target_dqn, optimizer):
+        states, actions, next_states, rewards, dones = zip(*mini_batch)
+
+        # FIX: states/next_states are tensors → stack, not torch.tensor()
+        states      = torch.stack(states)                                           # (B, S)
+        next_states = torch.stack(next_states)                                      # (B, S)
+
+        # FIX: actions are plain ints → torch.tensor() is correct here
+        actions     = torch.tensor(actions, dtype=torch.long).unsqueeze(1).to(device)  # (B, 1)
+
+        # FIX: rewards are scalar tensors → stack, not torch.tensor()
+        rewards     = torch.stack(rewards).to(device)                               # (B,)
+
+        dones       = torch.tensor(dones, dtype=torch.float32).to(device)           # (B,)
+
+        # --- Double-DQN target ---
         with torch.no_grad():
-            next_q_values = target_dqn(next_states).max(dim=1)[0]
-            target_q_values = rewards + (1-terminations) * self.gamma * next_q_values
-            
-        # Compute Q-values for the actions taken
-        current_q = policy_dqn(states).gather(1, index=actions).squeeze()
-        
-        # Compute loss and optimize
-        loss = self.loss_fn(current_q, target_q_values)
-        self.optimizer.zero_grad()
+            next_actions = policy_dqn(next_states).argmax(1, keepdim=True)          # (B, 1)
+            next_q       = target_dqn(next_states).gather(1, next_actions).squeeze(1)  # (B,)
+            target_q     = rewards + (1.0 - dones) * self.gamma * next_q            # (B,)
+
+        # FIX: squeeze(1) instead of squeeze() — safe for any batch size
+        current_q = policy_dqn(states).gather(1, actions).squeeze(1)               # (B,)
+
+        loss = self.loss_fn(current_q, target_q)
+
+        optimizer.zero_grad()
         loss.backward()
-        self.optimizer.step()
+        # FIX: gradient clipping — prevents Q-value explosion early in training
+        torch.nn.utils.clip_grad_norm_(policy_dqn.parameters(), max_norm=10)
+        optimizer.step()
 
 
 if __name__ == "__main__":
-    # parse command line arguments for training or testing
-    parser = argparse.ArgumentParser(description="DQN Agent for Flappy Bird")
-    parser.add_argument("hyperparameters", help="Path to hyperparameters file")
-    parser.add_argument("--train", action="store_true", help="Train the agent")
+    parser = argparse.ArgumentParser()
+    parser.add_argument("hyperparameters")
+    parser.add_argument("--train", action="store_true")
     args = parser.parse_args()
-    
-    dql = Agent(params_set=args.hyperparameters)
-    
-    if args.train:
-        print("Training the agent...")
-        dql.run_agent(is_training=True, render=False)
-        
-    else:
-        print("Testing the agent...")
-        dql.run_agent(is_training=False, render=True)
 
+    agent = Agent(args.hyperparameters)
+
+    if args.train:
+        agent.run_agent(is_training=True)
+    else:
+        agent.run_agent(is_training=False, render=True)
